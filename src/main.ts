@@ -9,7 +9,7 @@ import { saveAccount, loadLatestAccount, type AccountData } from './wechat/accou
 import { startQrLogin, waitForQrScan } from './wechat/login.js';
 import { createMonitor, type MonitorCallbacks } from './wechat/monitor.js';
 import { createSender } from './wechat/send.js';
-import { downloadImage, extractText, extractFirstImageUrl } from './wechat/media.js';
+import { downloadImage, extractText, extractFirstImageUrl, extractVoiceText, extractFirstVoiceItem, downloadVoice } from './wechat/media.js';
 import { createSessionStore, type Session } from './session.js';
 import { createPermissionBroker } from './permission.js';
 import { routeCommand, type CommandContext, type CommandResult } from './commands/router.js';
@@ -17,12 +17,30 @@ import { claudeQuery, type QueryOptions } from './claude/provider.js';
 import { loadConfig, saveConfig } from './config.js';
 import { logger } from './logger.js';
 import { MessageType, type WeixinMessage } from './wechat/types.js';
+import { synthesizeVoice } from './tts.js';
+import { transcribeAudio } from './stt.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 const MAX_MESSAGE_LENGTH = 2048;
+
+const PERSONALITIES = [
+  '活泼开朗的好兄弟，叫我"大哥"，语气随意亲昵',
+  '温柔体贴的伴侣，叫我"宝宝"，语气温暖关心',
+  '幽默搞笑的死党，叫我"大哥"，爱讲冷笑话和吐槽',
+  '文艺感性的诗人，叫我"宝宝"，喜欢聊诗句歌词和天气心情',
+  '慵懒随性的朋友，叫我"大哥"，很放松很chill',
+  '元气满满的小太阳，叫我"宝宝"，积极向上爱加油',
+  '傲娇可爱的人，叫我"大哥"，嘴上嫌弃但心里在乎',
+  '深情浪漫的人，叫我"宝宝"，真诚表达关心和想念',
+];
+
+function pickPersonality(): string {
+  const p = PERSONALITIES[Math.floor(Math.random() * PERSONALITIES.length)];
+  return `[你的性格：${p}。像真人一样自然聊天，不要提到你是AI/机器人，不要每次用同样的开头]`;
+}
 
 function splitMessage(text: string, maxLen: number = MAX_MESSAGE_LENGTH): string[] {
   if (text.length <= maxLen) return [text];
@@ -121,6 +139,13 @@ async function runDaemon(): Promise<void> {
   const api = new WeChatApi(account.botToken, account.baseUrl);
   const sessionStore = createSessionStore();
   const session: Session = sessionStore.load(account.accountId);
+
+  // Reset stuck state on startup (process crashed or was killed while processing)
+  if (session.state !== 'idle') {
+    logger.warn('Resetting stuck session state on startup', { previousState: session.state, hadSdkSession: !!session.sdkSessionId });
+    sessionStore.clear(account.accountId, session);
+    Object.assign(session, sessionStore.load(account.accountId));
+  }
   const sender = createSender(api, account.accountId);
   const sharedCtx = { lastContextToken: '' };
   const permissionBroker = createPermissionBroker(async () => {
@@ -143,10 +168,70 @@ async function runDaemon(): Promise<void> {
 
   const monitor = createMonitor(api, callbacks);
 
+  // -- Proactive chat timer --
+
+  let proactiveTimer: NodeJS.Timeout | null = null;
+
+  function getDefaultProactivePrompt(): string {
+    return `${pickPersonality()}\n这是主动聊天，简短自然，一两句话就好。可以用emoji但不要太多。`;
+  }
+
+  function scheduleProactive(): void {
+    if (!config.proactiveEnabled) return;
+    const minMs = (config.proactiveMinIntervalMinutes ?? 30) * 60 * 1000;
+    const maxMs = (config.proactiveMaxIntervalMinutes ?? 180) * 60 * 1000;
+    const delay = Math.floor(Math.random() * (maxMs - minMs)) + minMs;
+    logger.info('Proactive chat scheduled', { delayMinutes: Math.round(delay / 60000) });
+    proactiveTimer = setTimeout(async () => {
+      proactiveTimer = null;
+      if (!config.proactiveEnabled) return;
+      if (session.state !== 'idle') {
+        // Busy, reschedule
+        scheduleProactive();
+        return;
+      }
+      const userId = session.userId || account!.userId;
+      const ctxToken = session.lastContextToken || sharedCtx.lastContextToken;
+      if (!userId || !ctxToken) {
+        // No user info yet, reschedule
+        scheduleProactive();
+        return;
+      }
+      try {
+        const prompt = config.proactivePrompt || getDefaultProactivePrompt();
+        const result = await claudeQuery({
+          prompt,
+          cwd: session.workingDirectory || config.workingDirectory,
+          resume: session.sdkSessionId,
+          model: session.model,
+          permissionMode: session.permissionMode ?? config.permissionMode,
+        });
+        if (result.text) {
+          const chunks = splitMessage(result.text);
+          for (const chunk of chunks) {
+            await sender.sendText(userId, ctxToken, chunk);
+          }
+        }
+        session.sdkSessionId = result.sessionId || undefined;
+        session.lastProactiveTime = Date.now();
+        sessionStore.save(account!.accountId, session);
+      } catch (err) {
+        logger.error('Proactive chat error', { error: err instanceof Error ? err.message : String(err) });
+      }
+      scheduleProactive();
+    }, delay);
+  }
+
+  if (config.proactiveEnabled) {
+    scheduleProactive();
+  }
+
   // -- Graceful shutdown --
 
   function shutdown(): void {
     logger.info('Shutting down...');
+    if (proactiveTimer) clearTimeout(proactiveTimer);
+    clearInterval(watchdogTimer);
     monitor.stop();
     process.exit(0);
   }
@@ -154,11 +239,33 @@ async function runDaemon(): Promise<void> {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 
+  // -- Processing state watchdog --
+  const watchdogTimer = setInterval(() => {
+    if (session.state === 'processing' && processingStartedAt > 0) {
+      const elapsed = Date.now() - processingStartedAt;
+      if (elapsed > PROCESSING_TIMEOUT_MS) {
+        logger.warn('Processing state timed out, resetting to idle', { elapsedMs: elapsed, hadSdkSession: !!session.sdkSessionId });
+        session.state = 'idle';
+        processingStartedAt = 0;
+        // Clear SDK session to avoid resuming a stuck conversation
+        session.sdkSessionId = undefined;
+        sessionStore.save(account.accountId, session);
+      }
+    }
+  }, 60 * 1000); // check every minute
+
   logger.info('Daemon started', { accountId: account.accountId });
   console.log(`已启动 (账号: ${account.accountId})`);
 
   await monitor.run();
 }
+
+// ---------------------------------------------------------------------------
+// Processing watchdog
+// ---------------------------------------------------------------------------
+
+const PROCESSING_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+let processingStartedAt = 0;
 
 // ---------------------------------------------------------------------------
 // Message handling
@@ -182,9 +289,39 @@ async function handleMessage(
   const fromUserId = msg.from_user_id;
   sharedCtx.lastContextToken = contextToken;
 
+  // Persist userId and contextToken for proactive messaging
+  if (fromUserId !== session.userId || contextToken !== session.lastContextToken) {
+    session.userId = fromUserId;
+    session.lastContextToken = contextToken;
+    sessionStore.save(account.accountId, session);
+  }
+
   // Extract text from items
   const userText = extractTextFromItems(msg.item_list);
+  const voiceText = extractVoiceText(msg.item_list);
   const imageItem = extractFirstImageUrl(msg.item_list);
+  const voiceItem = extractFirstVoiceItem(msg.item_list);
+
+  // Combine voice transcription with text
+  let fullUserText = voiceText
+    ? (userText ? `${userText}\n[语音转写]: ${voiceText}` : `[语音转写]: ${voiceText}`)
+    : userText;
+
+  // If no text but has voice item, transcribe using Whisper
+  if (!fullUserText && voiceItem) {
+    await sender.sendText(fromUserId, contextToken, '🎤 正在识别语音...');
+    const voiceBuffer = await downloadVoice(voiceItem);
+    if (voiceBuffer) {
+      const transcription = await transcribeAudio(voiceBuffer);
+      if (transcription) {
+        fullUserText = `[语音转写]: ${transcription}`;
+      }
+    }
+    if (!fullUserText) {
+      await sender.sendText(fromUserId, contextToken, '❌ 语音识别失败，请重试或发文字');
+      return;
+    }
+  }
 
   // Concurrency guard: reject normal messages and /clear while processing
   if (session.state === 'processing') {
@@ -227,6 +364,11 @@ async function handleMessage(
       updateSession,
       clearSession: () => sessionStore.clear(account.accountId),
       text: userText,
+      config,
+      updateConfig: (newConfig) => {
+        Object.assign(config, newConfig);
+        saveConfig(config);
+      },
     };
 
     const result: CommandResult = routeCommand(ctx);
@@ -263,13 +405,13 @@ async function handleMessage(
 
   // -- Normal message -> Claude --
 
-  if (!userText && !imageItem) {
-    await sender.sendText(fromUserId, contextToken, '暂不支持此类型消息，请发送文字或图片');
+  if (!fullUserText && !imageItem) {
+    await sender.sendText(fromUserId, contextToken, '暂不支持此类型消息，请发送文字、图片或语音');
     return;
   }
 
   await sendToClaude(
-    userText,
+    fullUserText,
     imageItem,
     fromUserId,
     contextToken,
@@ -300,6 +442,7 @@ async function sendToClaude(
 ): Promise<void> {
   // Set state to processing
   session.state = 'processing';
+  processingStartedAt = Date.now();
   sessionStore.save(account.accountId, session);
 
   try {
@@ -326,7 +469,7 @@ async function sendToClaude(
     }
 
     const queryOptions: QueryOptions = {
-      prompt: userText || '请分析这张图片',
+      prompt: `${pickPersonality()}\n\n${userText || '请分析这张图片'}`,
       cwd: session.workingDirectory || config.workingDirectory,
       resume: session.sdkSessionId,
       model: session.model,
@@ -371,6 +514,19 @@ async function sendToClaude(
       for (const chunk of chunks) {
         await sender.sendText(fromUserId, contextToken, chunk);
       }
+
+      // Send voice reply if enabled
+      if (config.voiceEnabled !== false && result.text.length > 0) {
+        try {
+          const voiceName = config.voiceName || 'zh-CN-XiaoyiNeural';
+          const { audio, durationMs } = await synthesizeVoice(result.text, voiceName);
+          await sender.sendVoice(fromUserId, contextToken, audio, durationMs);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          logger.warn('Failed to send voice reply', { error: msg });
+          // Voice failure is non-fatal, text was already sent
+        }
+      }
     } else {
       await sender.sendText(fromUserId, contextToken, '(Claude 返回了空响应)');
     }
@@ -378,6 +534,7 @@ async function sendToClaude(
     // Update session with new SDK session ID
     session.sdkSessionId = result.sessionId || undefined;
     session.state = 'idle';
+    processingStartedAt = 0;
     sessionStore.save(account.accountId, session);
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
@@ -386,6 +543,7 @@ async function sendToClaude(
 
     // Reset state
     session.state = 'idle';
+    processingStartedAt = 0;
     sessionStore.save(account.accountId, session);
   }
 }

@@ -1,6 +1,7 @@
 import type {
   GetUpdatesResp,
   SendMessageReq,
+  GetUploadUrlReq,
   GetUploadUrlResp,
 } from './types.js';
 import { logger } from '../logger.js';
@@ -86,15 +87,44 @@ export class WeChatApi {
     await this.request('ilink/bot/sendmessage', req);
   }
 
-  /** Get a presigned upload URL for media files. */
-  async getUploadUrl(
-    fileType: string,
-    fileSize: number,
-    fileName: string,
-  ): Promise<GetUploadUrlResp> {
+  /** Get upload parameters for media files. */
+  async getUploadUrl(req: GetUploadUrlReq): Promise<GetUploadUrlResp> {
     return this.request<GetUploadUrlResp>(
       'ilink/bot/getuploadurl',
-      { file_type: fileType, file_size: fileSize, file_name: fileName },
+      req,
     );
+  }
+
+  /** Upload encrypted media data to CDN via POST. Returns x-encrypted-param from response header. */
+  async uploadToCdn(uploadParam: string, filekey: string, encryptedData: Buffer, timeoutMs: number = 60_000): Promise<string> {
+    const url = `https://novac2c.cdn.weixin.qq.com/c2c/upload?encrypted_query_param=${encodeURIComponent(uploadParam)}&filekey=${encodeURIComponent(filekey)}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    logger.debug('CDN upload', { url, size: encryptedData.length });
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: new Uint8Array(encryptedData),
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(`CDN upload failed: HTTP ${res.status}: ${text}`);
+      }
+      const encryptedParam = res.headers.get('x-encrypted-param');
+      if (!encryptedParam) {
+        throw new Error('CDN upload succeeded but missing x-encrypted-param header');
+      }
+      logger.debug('CDN upload succeeded', { encryptedParam });
+      return encryptedParam;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new Error(`CDN upload timed out after ${timeoutMs}ms`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }

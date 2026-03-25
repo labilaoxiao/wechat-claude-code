@@ -1,7 +1,8 @@
 import type { Session } from '../session.js';
+import type { Config } from '../config.js';
 import { findSkill } from '../claude/skill-scanner.js';
 import { logger } from '../logger.js';
-import { handleHelp, handleClear, handleModel, handleStatus, handleSkills, handleUnknown } from './handlers.js';
+import { handleHelp, handleClear, handleModel, handleStatus, handleSkills, handleUnknown, handleProactive, handleVoice } from './handlers.js';
 
 export interface CommandContext {
   accountId: string;
@@ -9,6 +10,8 @@ export interface CommandContext {
   updateSession: (partial: Partial<Session>) => void;
   clearSession: () => Session;
   text: string;
+  config: Config;
+  updateConfig: (c: Config) => void;
 }
 
 export interface CommandResult {
@@ -52,6 +55,10 @@ export function routeCommand(ctx: CommandContext): CommandResult {
       return handleStatus(ctx);
     case 'skills':
       return handleSkills();
+    case 'proactive':
+      return handleProactive(args, ctx.config, ctx.updateConfig);
+    case 'voice':
+      return handleVoice(args, ctx.config, ctx.updateConfig);
     default:
       return handleUnknown(cmd, args);
   }

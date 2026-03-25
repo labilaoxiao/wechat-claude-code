@@ -13,6 +13,9 @@ export interface Session {
   model?: string;
   permissionMode?: 'default' | 'acceptEdits' | 'plan';
   state: SessionState;
+  lastContextToken?: string;
+  userId?: string;
+  lastProactiveTime?: number;
 }
 
 export interface PendingPermission {
@@ -45,6 +48,8 @@ export function createSessionStore() {
       model: currentSession?.model,
       permissionMode: currentSession?.permissionMode,
       state: 'idle',
+      lastContextToken: currentSession?.lastContextToken,
+      userId: currentSession?.userId,
     };
     save(accountId, session);
     return session;

@@ -50,3 +50,53 @@ export function extractText(item: MessageItem): string {
 export function extractFirstImageUrl(items?: MessageItem[]): MessageItem | undefined {
   return items?.find((item) => item.type === MessageItemType.IMAGE);
 }
+
+/**
+ * Extract voice transcription text from voice items.
+ * Checks both WeChat's native 'text' field and the 'voice_text' field.
+ */
+export function extractVoiceText(items?: MessageItem[]): string {
+  if (!items) return '';
+  return items
+    .filter((item) => item.type === MessageItemType.VOICE)
+    .map((item) => {
+      const vi = item.voice_item;
+      return vi?.text || vi?.voice_text || '';
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
+/**
+ * Find the first VOICE type item in a list.
+ */
+export function extractFirstVoiceItem(items?: MessageItem[]): MessageItem | undefined {
+  return items?.find((item) => item.type === MessageItemType.VOICE);
+}
+
+/**
+ * Download a CDN voice file, decrypt it, and return as Buffer.
+ * Supports both 'media' and 'cdn_media' field structures.
+ * Returns null on failure.
+ */
+export async function downloadVoice(item: MessageItem): Promise<Buffer | null> {
+  const vi = item.voice_item;
+  // Try 'media' field first (actual WeChat API structure), then 'cdn_media'
+  const cdnMedia = vi?.media
+    ? { encrypt_query_param: vi.media.encrypt_query_param, aes_key: vi.media.aes_key }
+    : vi?.cdn_media;
+
+  if (!cdnMedia) {
+    return null;
+  }
+
+  try {
+    const decrypted = await downloadAndDecrypt(cdnMedia.encrypt_query_param, cdnMedia.aes_key);
+    logger.info('Voice downloaded and decrypted', { size: decrypted.length });
+    return decrypted;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    logger.warn('Failed to download voice', { error: msg });
+    return null;
+  }
+}

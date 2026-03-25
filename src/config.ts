@@ -6,6 +6,12 @@ export interface Config {
   workingDirectory: string;
   model?: string;
   permissionMode?: "default" | "acceptEdits" | "plan";
+  proactiveEnabled?: boolean;
+  proactiveMinIntervalMinutes?: number;
+  proactiveMaxIntervalMinutes?: number;
+  proactivePrompt?: string;
+  voiceEnabled?: boolean;
+  voiceName?: string;
 }
 
 const CONFIG_DIR = join(homedir(), ".wechat-claude-code");
@@ -44,6 +50,24 @@ function parseConfigFile(content: string): Config {
           config.permissionMode = value;
         }
         break;
+      case "proactiveEnabled":
+        config.proactiveEnabled = value === "true";
+        break;
+      case "proactiveMinIntervalMinutes":
+        config.proactiveMinIntervalMinutes = parseInt(value, 10) || 30;
+        break;
+      case "proactiveMaxIntervalMinutes":
+        config.proactiveMaxIntervalMinutes = parseInt(value, 10) || 180;
+        break;
+      case "proactivePrompt":
+        config.proactivePrompt = value;
+        break;
+      case "voiceEnabled":
+        config.voiceEnabled = value === "true";
+        break;
+      case "voiceName":
+        config.voiceName = value;
+        break;
     }
   }
   return config;
@@ -68,6 +92,24 @@ export function saveConfig(config: Config): void {
   }
   if (config.permissionMode) {
     lines.push(`permissionMode=${config.permissionMode}`);
+  }
+  if (config.proactiveEnabled) {
+    lines.push(`proactiveEnabled=true`);
+  }
+  if (config.proactiveMinIntervalMinutes !== undefined) {
+    lines.push(`proactiveMinIntervalMinutes=${config.proactiveMinIntervalMinutes}`);
+  }
+  if (config.proactiveMaxIntervalMinutes !== undefined) {
+    lines.push(`proactiveMaxIntervalMinutes=${config.proactiveMaxIntervalMinutes}`);
+  }
+  if (config.proactivePrompt) {
+    lines.push(`proactivePrompt=${config.proactivePrompt}`);
+  }
+  if (config.voiceEnabled !== undefined) {
+    lines.push(`voiceEnabled=${config.voiceEnabled}`);
+  }
+  if (config.voiceName) {
+    lines.push(`voiceName=${config.voiceName}`);
   }
   writeFileSync(CONFIG_PATH, lines.join("\n") + "\n", "utf-8");
   chmodSync(CONFIG_PATH, 0o600);

@@ -40,8 +40,21 @@ export interface ImageItem {
   cdn_media: CDNMedia;
 }
 
+export interface VoiceMedia {
+  encrypt_query_param: string;
+  aes_key: string;
+  cdn_url?: string;
+  encrypt_type?: number;
+}
+
 export interface VoiceItem {
-  cdn_media: CDNMedia;
+  media?: VoiceMedia;
+  cdn_media?: CDNMedia;
+  encode_type?: number;
+  bits_per_sample?: number;
+  sample_rate?: number;
+  playtime?: number;
+  text?: string;
   voice_text?: string;
 }
 
@@ -109,15 +122,28 @@ export interface SendMessageReq {
 
 // ── GetUploadUrl API ────────────────────────────────────────────────────────
 
+export enum UploadMediaType {
+  IMAGE = 1,
+  VIDEO = 2,
+  FILE = 3,
+  VOICE = 4,
+}
+
 export interface GetUploadUrlReq {
-  file_type: string;
-  file_size: number;
-  file_name: string;
+  filekey: string;
+  media_type: UploadMediaType;
+  to_user_id: string;
+  rawsize: number;
+  rawfilemd5: string;
+  filesize: number;
+  no_need_thumb: boolean;
+  aeskey: string;
+  base_info: { channel_version: string };
 }
 
 export interface GetUploadUrlResp {
-  errcode: number;
-  url: string;
-  aes_key: string;
-  encrypt_query_param: string;
+  ret?: number;
+  retmsg?: string;
+  upload_param?: string;
+  thumb_upload_param?: string;
 }
